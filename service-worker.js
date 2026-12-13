@@ -1,45 +1,24 @@
-/* C++ do Zero — service worker. Cacheia tudo na primeira visita para funcionar offline. */
-const CACHE = "cpp-do-zero-v2";
-const FILES = [
-  "./",
-  "./index.html",
-  "./styles.css",
-  "./app.js",
-  "./data.js",
-  "./practice.js",
-  "./pensar.js",
-  "./manifest.json",
-  "./icon.svg",
-  "./icon-192.png",
-  "./icon-512.png"
-];
-
-self.addEventListener("install", (event) => {
-  event.waitUntil(
-    caches.open(CACHE).then((cache) => cache.addAll(FILES)).then(() => self.skipWaiting())
-  );
+/* CPP-EDU-01: cache exclusivo deste escopo; atualização atômica do conjunto de arquivos. */
+const PREFIX = 'cpp-do-zero:' + self.registration.scope + ':';
+const CACHE = PREFIX + 'edu09-final-v1';
+const FILES = ['./', './index.html', './styles.css', './app.js', './data.js', './practice.js', './pensar.js', './edu02-data.js', './edu02.js', './edu03-traces.js', './edu03.js', './edu07-mechanics.js', './edu07-projects.js', './edu07.js', './edu08.js', './manifest.json', './icon.svg', './icon-192.png', './icon-512.png'];
+self.addEventListener('install', event => {
+  event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(FILES.map(f => new Request(new URL(f, self.registration.scope), {cache: 'reload'})))).then(() => self.skipWaiting()));
 });
-
-self.addEventListener("activate", (event) => {
-  event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k)))
-    ).then(() => self.clients.claim())
-  );
+self.addEventListener('activate', event => {
+  event.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(k => k.startsWith(PREFIX) && k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim()));
 });
-
-self.addEventListener("fetch", (event) => {
-  if (event.request.method !== "GET") return;
-  event.respondWith(
-    caches.match(event.request, { ignoreSearch: true }).then((cached) => {
-      if (cached) return cached;
-      return fetch(event.request).then((res) => {
-        if (res && res.ok && new URL(event.request.url).origin === self.location.origin) {
-          const copy = res.clone();
-          caches.open(CACHE).then((cache) => cache.put(event.request, copy));
-        }
-        return res;
-      }).catch(() => caches.match("./index.html"));
-    })
-  );
+self.addEventListener('fetch', event => {
+  const req = event.request, url = new URL(req.url);
+  if (url.pathname.startsWith('/api/') || req.method !== 'GET' || url.origin !== self.location.origin || !url.href.startsWith(self.registration.scope)) return;
+  event.respondWith((async () => {
+    const cache = await caches.open(CACHE);
+    const cached = await cache.match(req, {ignoreSearch: true});
+    if (cached) return cached;
+    try { return await fetch(req); }
+    catch (e) {
+      if (req.mode === 'navigate') return (await cache.match(new URL('./index.html', self.registration.scope))) || Response.error();
+      return Response.error();
+    }
+  })());
 });

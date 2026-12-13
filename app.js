@@ -5,17 +5,40 @@
   "use strict";
   var KEY = "cpp-zero-v1";
   var INTERVALS = [1, 3, 7]; // dias
+  var storageWarning = "";
+  var preserveOriginal = false;
   var state = load();
   var quizState = {}; // semana -> {answers: [], done: bool}
   var flashState = { week: "all", idx: 0, flipped: false, order: [] };
 
   function blank() {
     return { completed: {}, reviews: {}, notes: {}, quiz: {}, miniDone: {},
-      ex: {}, xp: 0, streak: { last: null, count: 0 }, treino: {}, warm: null, best: 0, fer: null };
+      ex: {}, xp: 0, streak: { last: null, count: 0 }, treino: {}, warm: null, best: 0, fer: null, edu02: EDU02.blank(), edu03: EDU03.blank(), edu07: EDU07.blank() };
   }
+  // Keep the legacy storage key and exercise IDs. Validate before replacing any data.
+  function isMap(v) { return v !== null && typeof v === "object" && !Array.isArray(v); }
+  function dateOK(v) { return typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v) && !isNaN(Date.parse(v)) && new Date(v).toISOString().slice(0, 10) === v; }
+  function numOK(v) { return Number.isSafeInteger(v) && v >= 0; }
   function ensure(s) {
+    if (!isMap(s) || !Object.prototype.hasOwnProperty.call(s, "completed") || !isMap(s.completed)) throw new Error("Formato de progresso inválido");
     var b = blank();
     Object.keys(b).forEach(function (k) { if (s[k] === undefined || s[k] === null) s[k] = b[k]; });
+    ["completed", "reviews", "notes", "quiz", "miniDone", "ex", "treino", "streak"].forEach(function (k) {
+      if (!isMap(s[k])) throw new Error("Campo inválido: " + k);
+      if (Object.keys(s[k]).some(function (x) { return ["__proto__", "constructor", "prototype"].includes(x); })) throw new Error("Chave inválida");
+    });
+    function every(k, fn) { if (!Object.values(s[k]).every(fn)) throw new Error("Campo inválido: " + k); }
+    every("completed", dateOK);
+    every("reviews", function (v) { return Array.isArray(v) && v.every(dateOK); });
+    every("notes", function (v) { return typeof v === "string"; });
+    every("miniDone", function (v) { return typeof v === "boolean"; });
+    function scoreOK(v) { return isMap(v) && numOK(v.score) && numOK(v.total) && v.score <= v.total && dateOK(v.date); }
+    every("quiz", scoreOK); every("treino", scoreOK);
+    every("ex", function (v) { return isMap(v) && numOK(v.box) && v.box <= 5 && numOK(v.ok) && numOK(v.err) && (v.last === null || dateOK(v.last)) && (v.due === null || dateOK(v.due)); });
+    if (!numOK(s.xp) || !numOK(s.best) || !numOK(s.streak.count) || !(s.streak.last === null || dateOK(s.streak.last)) || !(s.warm === null || dateOK(s.warm)) || !(s.fer === null || dateOK(s.fer))) throw new Error("Estatísticas inválidas");
+    EDU02.validate(s.edu02);
+    EDU03.validate(s.edu03);
+    EDU07.validate(s.edu07);
     return s;
   }
   function load() {
@@ -23,9 +46,21 @@
       var raw = localStorage.getItem(KEY);
       if (!raw) return blank();
       return ensure(JSON.parse(raw));
-    } catch (e) { return blank(); }
+    } catch (e) {
+      preserveOriginal = true;
+      storageWarning = "Não foi possível carregar o progresso salvo. O original não será sobrescrito automaticamente. Exporte o progresso original pela tela de recuperação.";
+      return blank();
+    }
   }
-  function save() { try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) {} renderProgressMini(); }
+  function save(force) {
+    try {
+      if (preserveOriginal && !force) { renderProgressMini(); return false; }
+      localStorage.setItem(KEY, JSON.stringify(state));
+      preserveOriginal = false;
+      storageWarning = "";
+      renderProgressMini(); return true;
+    } catch (e) { storageWarning = "Não foi possível gravar o progresso. Exporte uma cópia antes de fechar a página."; renderProgressMini(); return false; }
+  }
 
   function $(id) { return document.getElementById(id); }
   function esc(s) {
@@ -35,8 +70,8 @@
     try { return (typeof window.matchMedia === "function" && window.matchMedia("(max-width: 860px)").matches) || "ontouchstart" in window; }
     catch (e) { return false; }
   }
-  function todayStr(d) { var t = d || new Date(); return t.toISOString().slice(0, 10); }
-  function addDays(iso, n) { var d = new Date(iso + "T12:00:00"); d.setDate(d.getDate() + n); return d.toISOString().slice(0, 10); }
+  function todayStr(d) { var t = d || new Date(); return t.getFullYear() + "-" + String(t.getMonth()+1).padStart(2,"0") + "-" + String(t.getDate()).padStart(2,"0"); }
+  function addDays(iso, n) { var d = new Date(iso + "T12:00:00"); d.setDate(d.getDate() + n); return todayStr(d); }
   function allLessons() { return CURSO.semanas.flatMap(function (w) { return w.licoes; }); }
   function readyLessons() { return allLessons().filter(function (l) { return l.pronto !== false; }); }
   function findLesson(id) {
@@ -58,7 +93,7 @@
   function nextDue(id) {
     if (!state.completed[id]) return null;
     var stage = reviewStage(id);
-    if (stage >= INTERVALS.length) return null; // dominada
+    if (stage >= INTERVALS.length) return null; // ciclo de revisões encerrado, não comprova domínio
     var base = stage === 0 ? state.completed[id] : state.reviews[id][state.reviews[id].length - 1];
     return addDays(base, INTERVALS[stage]);
   }
@@ -72,6 +107,7 @@
       .sort(function (a, b) { return nextDue(a.id) < nextDue(b.id) ? -1 : 1; });
   }
   function markReviewed(id) {
+    if (!state.completed[id] || !nextDue(id) || nextDue(id) > todayStr()) return;
     if (!state.reviews[id]) state.reviews[id] = [];
     state.reviews[id].push(todayStr());
     save(); renderSidebar();
@@ -97,15 +133,23 @@
   // ---------- Menu lateral ----------
   function renderSidebar() {
     var sb = $("sidebar");
-    var html = '<input class="nav-search" id="navSearch" type="text" placeholder="Buscar lição… (ex.: switch)" aria-label="Buscar lição">';
+    var html = '<button class="menu-close" id="menu-close" type="button">Fechar menu (Esc)</button><input class="nav-search" id="navSearch" type="text" placeholder="Buscar lição… (ex.: switch)" aria-label="Buscar lição">';
     html += '<button class="nav-item" data-go="home">🏠 Início e progresso</button>';
     html += '<button class="nav-item" data-go="aquecimento">🔥 Aquecimento de hoje <span class="badge">' + (state.warm === todayStr() ? "feito ✓" : "5 min") + '</span></button>';
     html += '<button class="nav-item" data-go="relampago">⚡ Desafio relâmpago</button>';
     html += '<button class="nav-item" data-go="ferramenta">🧭 Qual ferramenta?</button>';
+    html += '<button class="nav-item" data-go="pensar2">🧠 Aprender a pensar como programador</button>';
+    html += '<button class="nav-item" data-go="professor">💡 Professor de C++</button>';
+    html += '<button class="nav-item" data-go="laboratorio">💻 Laboratório de código C++</button>';
+    html += '<button class="nav-item" data-go="unreal">🎮 Laboratório Unreal Engine 5</button>';
+    html += '<button class="nav-item" data-go="mecanicas">📚 Biblioteca de mecânicas</button>';
+    html += '<button class="nav-item" data-go="visualizar">▶ Entenda o que o código faz</button>';
+    html += '<button class="nav-item" data-go="competencias">📊 Mapa de competências</button>';
     html += '<button class="nav-item" data-go="mapa">🗺️ Mapa de ferramentas</button>';
     html += '<button class="nav-item" data-go="revisao">🔁 Revisão espaçada <span class="badge">' + dueList().length + ' para hoje</span></button>';
     html += '<button class="nav-item" data-go="flash">🃏 Flashcards</button>';
     html += '<button class="nav-item" data-go="caderno">📓 Caderno de erros</button>';
+    html += '<button class="nav-item" data-go="acessibilidade">Acessibilidade</button>';
     html += '<button class="nav-item" data-go="progresso">💾 Exportar / importar progresso</button>';
     html += '<hr class="sep">';
     CURSO.semanas.forEach(function (w) {
@@ -120,8 +164,9 @@
       html += '<button class="lesson-link" data-review="' + w.n + '"><span class="check">★</span><span>Revisão da semana' + (w.mini ? " + mini projeto" : " + prova") + "</span></button>";
       html += "</div>";
     });
-    html += '<p class="muted small" style="padding:12px 8px">Semanas 1 a 3 completas. Semanas 4 a 12 já estão no menu com título e objetivo — peça a próxima semana quando terminar a anterior.</p>';
+    html += '<p class="muted small" style="padding:12px 8px">CPP-EDU-09 · 60 aulas · 9 projetos Unreal · 30 mecânicas.</p>';
     sb.innerHTML = html;
+    var close = $("menu-close"); if (close) close.addEventListener("click", function(){closeMenu(true);});
     var search = $("navSearch");
     if (search) search.addEventListener("input", function () {
       var q = search.value.toLowerCase();
@@ -134,26 +179,62 @@
     sb.querySelectorAll("[data-review]").forEach(function (el) { el.addEventListener("click", function () { go("semana/" + el.getAttribute("data-review")); closeMenu(); }); });
     sb.querySelectorAll("[data-week]").forEach(function (el) { el.addEventListener("click", function () { go("semana/" + el.getAttribute("data-week")); closeMenu(); }); });
     renderProgressMini();
+    updateCurrentNav();
   }
   function renderProgressMini() {
     var el = $("progressMini");
-    if (el) el.textContent = "🔥 " + streakNow() + " · Nv " + levelOf(state.xp) + " · " + state.xp + " XP";
+    if (el) el.textContent = (storageWarning ? "⚠ Progresso não salvo · " : "") + "🔥 " + streakNow() + " · Nv " + levelOf(state.xp) + " · " + state.xp + " XP";
   }
 
   // ---------- Navegação ----------
-  function go(route) { location.hash = "#/" + route; }
-  function closeMenu() {
-    $("sidebar").classList.remove("open"); $("scrim").classList.add("hidden");
-    $("hamburger").setAttribute("aria-expanded", "false");
+  function go(r) { if(location.hash === "#/" + r){route();} else location.hash = "#/" + r; }
+  function syncMenu() {
+    var sb=$("sidebar"), mobile=window.matchMedia("(max-width: 860px)").matches, open=mobile&&sb.classList.contains("open");
+    if(!mobile){sb.classList.remove("open");$("scrim").classList.add("hidden");}
+    sb.inert=mobile&&!open;
+    $("content").inert=open; document.querySelector(".topbar").inert=open; $("skip-content").inert=open;
+    $("hamburger").setAttribute("aria-expanded", String(open));
+    $("hamburger").setAttribute("aria-label",open?"Fechar menu":"Abrir menu");
   }
-  function route() {
+  function closeMenu(restore) {
+    var wasOpen=$("sidebar").classList.contains("open");
+    $("sidebar").classList.remove("open"); $("scrim").classList.add("hidden");
+    syncMenu(); if(restore&&wasOpen) $("hamburger").focus();
+  }
+  function route(initial) {
+    closeMenu(false); renderRoute();
+    updateCurrentNav();
+    var main=$("content"), heading=main.querySelector("h1"); main.setAttribute("aria-label",heading?heading.textContent:"Conteúdo do curso");
+    if(initial!==false)main.focus({preventScroll:true}); window.scrollTo(0,0);
+  }
+  function updateCurrentNav() {
+    var h=location.hash.replace(/^#\/?/,"")||"home";
+    $("sidebar").querySelectorAll("[data-go],[data-lesson],[data-week],[data-review]").forEach(function(el){
+      var dest=el.dataset.go||(el.dataset.lesson?"licao/"+el.dataset.lesson:"semana/"+(el.dataset.week||el.dataset.review));
+      if(dest===h)el.setAttribute("aria-current","page");else el.removeAttribute("aria-current");
+    });
+  }
+  function renderRoute() {
     stopRelampago();
     var h = location.hash.replace(/^#\/?/, "");
     if (!h) return renderHome();
     var parts = h.split("/");
+    if (parts[0] === "acessibilidade") return EDU08.render($("content"));
     if (parts[0] === "aquecimento") return renderAquecimento();
     if (parts[0] === "relampago") return renderRelampago();
     if (parts[0] === "ferramenta") return renderFerramenta();
+    if (parts[0] === "pensar2") return renderEduCatalog(false);
+    if (parts[0] === "professor") return renderEduCatalog(true);
+    if (parts[0] === "laboratorio") { EDU03.editor($("content"),state.edu03,save); window.scrollTo(0,0); return; }
+    if (parts[0] === "visualizar") { EDU03.trace($("content")); window.scrollTo(0,0); return; }
+    if (parts[0] === "unreal" || parts[0] === "mecanicas") {
+      var target = $("content");
+      if (parts[0] === "unreal") { if (parts[1]) EDU07.project(target,state,parts[1],save); else EDU07.catalog(target,state); }
+      else { if (parts[1]) EDU07.mechanic(target,state,parts[1],save,go); else EDU07.library(target); }
+      bindGo(target); window.scrollTo(0,0); return;
+    }
+    if (parts[0] === "competencias") return renderEduCompetencies();
+    if (parts[0] === "pratica2") return renderEduTask(parts[1]);
     if (parts[0] === "mapa") return renderMapa();
     if (parts[0] === "licao") return renderLesson(parts[1]);
     if (parts[0] === "semana") return renderWeek(parseInt(parts[1], 10));
@@ -184,24 +265,26 @@
     var c = $("content");
     var html = "";
     html += "<h1>C++ do Zero até a Unreal Engine 5</h1>";
-    html += '<p class="muted">Aprenda fazendo: cada lição tem um treino curto com exercícios que você resolve no toque ou digitando, e o app corrige na hora. Do zero absoluto até programar jogos na Unreal Engine 5.</p>';
+    html += '<p class="muted">Aprenda fazendo: cada lição tem um treino curto com exercícios que você resolve no toque ou digitando, e o app oferece feedback didático. A versão estática não compila C++; o auxiliar local opcional permite testar C++ real. Nenhum desses registros comprova domínio sozinho. Do zero absoluto até programar jogos na Unreal Engine 5.</p>';
     {
       html += xpCard();
+      html += eduDashboard();
+      html += EDU07.dashboard(state);
       html += '<div class="quick">'
         + '<button data-go="licao/' + (next ? next.id : "1.1") + '"><b>▶ Continuar</b>' + (next ? esc(next.titulo) : "Começar") + '</button>'
         + '<button data-go="aquecimento"><b>🔥 Aquecimento</b>' + (state.warm === todayStr() ? "Feito hoje ✓ (dá para repetir)" : "5 minutos de repetição") + '</button>'
-        + '<button data-go="relampago"><b>⚡ Relâmpago</b>60 segundos • recorde: ' + state.best + '</button>'
+        + '<button data-go="relampago"><b>⚡ Relâmpago</b>' + (EDU08.untimed()?'10 perguntas sem tempo':'60 segundos • recorde: '+state.best) + '</button>'
         + '<button data-go="ferramenta"><b>🧭 Qual ferramenta?</b>Aprender a decidir qual código usar</button>'
         + '<button data-go="mapa"><b>🗺️ Mapa de ferramentas</b>Situação → código</button>'
         + '<button data-go="flash"><b>🃏 Flashcards</b>Revisar rápido</button>'
         + '<button data-go="caderno"><b>📓 Caderno de erros</b>Ver minhas anotações</button></div>';
     }
     html += '<div class="card"><h2>Seu progresso</h2><div class="progressbar"><span style="width:' + pct + '%"></span></div>'
-      + "<p><b>" + pct + "%</b> — " + done + " de " + ready.length + " lições prontas concluídas. Plano completo: 60 lições em 12 semanas (15 prontas agora, o resto chega por semana).</p>"
+      + "<p><b>" + pct + "%</b> — " + done + " de " + ready.length + " lições prontas estudadas. Plano completo: " + allLessons().length + " lições em 12 semanas; " + ready.length + " estão disponíveis nesta versão. Marcar como estudada não comprova domínio.</p>"
       + '<div class="btnrow">' + (next ? '<button class="btn" data-go="licao/' + next.id + '">Continuar: ' + esc(next.titulo) + '</button>' : '<button class="btn" data-go="licao/1.1">Começar pela Semana 1</button>')
       + '<button class="btn secondary" data-go="revisao">Ver revisão de hoje</button></div></div>';
     html += '<div class="kpi">'
-      + '<div class="box"><div class="num">' + done + '</div><div class="lbl">lições concluídas</div></div>'
+      + '<div class="box"><div class="num">' + done + '</div><div class="lbl">lições estudadas</div></div>'
       + '<div class="box"><div class="num">' + due.length + '</div><div class="lbl">para revisar hoje</div></div>'
       + '<div class="box"><div class="num">' + Object.keys(state.notes).filter(function (k) { return state.notes[k]; }).length + '</div><div class="lbl">anotações no caderno</div></div>'
       + '<div class="box"><div class="num">' + Object.keys(state.quiz).length + '</div><div class="lbl">provas feitas</div></div></div>';
@@ -217,10 +300,10 @@
     }
     html += '<div class="card"><h2>Como funciona o plano</h2><ol class="steps">'
       + "<li><b>Semanas 1 a 3 (prontas):</b> primeiro programa, variáveis e decisões (if, else, switch).</li>"
-      + "<li><b>Semanas 4 a 12 (no menu):</b> laços, funções, arrays e vector, ponteiros, classes e herança, depuração, STL e templates, conceitos de jogos e Unreal Engine 5 com C++.</li>"
-      + "<li><b>Mini projetos:</b> ficha de personagem, aventura de texto, adivinhe o número, calculadora, jogo da velha, batalha por turnos e um item coletável na Unreal.</li>"
-      + "<li><b>Marco da Semana 6:</b> crie um jogo de texto sem consultar a solução.</li>"
-      + "<li><b>Provas:</b> 5 questões no fim de cada semana, feitas para o toque do celular.</li></ol>"
+      + "<li><b>Semanas 4 a 7 (disponíveis):</b> laços, funções, coleções e memória.</li><li><b>Semanas 8 a 10 (disponíveis):</b> classes, orientação a objetos, depuração e C++ moderno.</li><li><b>Semanas 11 e 12 (disponíveis):</b> Unreal Engine 5 com C++.</li>"
+      + "<li><b>Mini projetos:</b> ficha de personagem, combate, inventário e primeiro jogo na Unreal. A trilha paralela oferece nove projetos adicionais.</li>"
+      + "<li><b>Objetivo da prática:</b> escreva, compile e teste suas soluções sem consultar o exemplo.</li>"
+      + "<li><b>Provas:</b> 5 questões sorteadas nas semanas disponíveis, com feedback ao finalizar.</li></ol>"
       + '<p class="muted small">Seu progresso fica salvo neste aparelho (localStorage). Para levar do PC para o iPhone, use <b>Exportar / importar progresso</b> no menu.</p></div>';
     html += '<p class="footer-note">Funciona offline depois do primeiro carregamento. Para instalar no iPhone: Safari → Compartilhar → Adicionar à Tela de Início. Veja o passo a passo no arquivo README.md do projeto.</p>';
     c.innerHTML = html;
@@ -242,9 +325,9 @@
     if (l.pronto === false) {
       c.innerHTML = "<p class='muted'>Semana " + w.n + " • Dia " + l.dia + " • Em breve</p>"
         + "<h1>" + esc(l.titulo) + "</h1>"
-        + '<div class="callout"><b>Esta lição ainda não está pronta.</b> Ela faz parte das Semanas 4 a 12, que já estão no menu com título e objetivo. Termine as Semanas 1 a 3 e peça a próxima semana.</div>'
+        + '<div class="callout"><b>Esta lição ainda não está pronta.</b> Ela faz parte das Semanas 11 e 12, que já estão no menu com título e objetivo. As próximas aulas serão desenvolvidas nas fases de expansão.</div>'
         + "<p><b>Objetivo:</b> " + esc(l.objetivo) + "</p>"
-        + "<h2>Como pedir as próximas semanas</h2><p>Quando terminar a Semana 3, me diga: <b>“Me entrega a Semana 4 completa”</b> — e eu devolvo o arquivo <code>data.js</code> atualizado com as 5 lições, a prova de 5 questões, os erros comuns e o mini projeto dessa semana. Repita para as Semanas 5, 6, 7… até a 12.</p>"
+
         + '<div class="btnrow"><button class="btn" data-go="home">Voltar ao início</button></div>';
       bindGo(c); return;
     }
@@ -252,32 +335,41 @@
     html += "<p class='muted'>Semana " + w.n + " — " + esc(w.titulo) + " • Dia " + l.dia + " • cerca de " + l.minutos + " minutos</p>";
     html += "<h1>" + esc(l.titulo) + "</h1>";
     html += '<div class="callout"><b>Objetivo desta lição:</b> ' + esc(l.objetivo) + "<br><b>Como saber que aprendi:</b> " + esc(l.aprendi) + "</div>";
+    var E = EDU02_LESSONS[l.id];
+    if (E) html += eduIntro(E);
     var P = trainOf(l);
-    if (P) {
-      html += '<div class="card"><h2>⚡ Em 30 segundos</h2><p>' + esc(P.resumo) + "</p></div>";
-      html += '<div class="card" id="treinoCard"><h2>🎮 Treino <span class="muted small">' + P.ex.length + " exercícios • uns 10 minutos</span></h2><div id=\"treinoHost\"></div></div>";
-      html += '<p class="muted small">🧭 Não sabe qual código usar? <button class="btn secondary mini" data-go="mapa">Abrir o Mapa de ferramentas</button></p>';
-    }
-    html += '<details class="card"' + (P ? "" : " open") + '><summary class="sum"><b>📖 Explicação completa' + (P ? " (opcional — abra se travar)" : "") + "</b></summary>";
+    html += '<details class="card" open><summary class="sum"><b>📖 Explicação completa</b></summary>';
     (l.blocos || []).forEach(function (b) {
       if (b.h) html += "<h3>" + esc(b.h) + "</h3>";
       html += "<p>" + esc(b.t) + "</p>";
     });
+    if (w.n >= 11) html += '<div class="callout"><b>Ambiente: Unreal Engine 5 no PC.</b> Os trechos da aula exigem um projeto UE. O desafio de transferência é C++17 puro e funciona no laboratório. No iPhone, estude e prepare rascunhos; não registre execução que não ocorreu.</div>';
     if (l.codigo) html += codeBlock(l.codigo.titulo, l.codigo.texto, l.codigo.obs);
     html += "</details>";
+    if (E) html += eduReflectionHTML(l.id, "prediction", "4. Preveja antes de executar");
+    if (E) html += eduTaskLink(E.tasks[0], "5–6. Raciocínio, escrita e prática no PC");
+    if (E) html += eduReflectionHTML(l.id, "debug", "7. Encontre e corrija o bug");
+    if (P) {
+      html += '<div class="card"><h2>⚡ Em 30 segundos</h2><p>' + esc(P.resumo) + "</p></div>";
+      html += '<div class="card" id="treinoCard"><h2>8. 🎮 Treino de reconhecimento e revisão <span class="muted small">' + P.ex.length + " exercícios • uns 10 minutos</span></h2><div id=\"treinoHost\"></div></div>";
+      html += '<p class="muted small">🧭 Não sabe qual código usar? <button class="btn secondary mini" data-go="mapa">Abrir o Mapa de ferramentas</button></p>';
+    }
     if (l.exercicio || l.dica || l.solucao) {
-      html += '<details class="card"><summary class="sum"><b>💻 Desafio no PC (opcional)</b></summary>';
+      html += '<details class="card"><summary class="sum"><b>Prática guiada complementar (material original)</b></summary>';
       if (l.exercicio) {
         html += "<p><b>" + esc(l.exercicio.titulo) + "</b></p><p>" + esc(l.exercicio.texto) + "</p>";
         if (l.exercicio.passos) { html += '<ol class="steps">' + l.exercicio.passos.map(function (s) { return "<li>" + esc(s) + "</li>"; }).join("") + "</ol>"; }
       }
       if (l.dica) html += '<details class="inner"><summary class="sum"><b>💡 Dica (tente primeiro sem ela)</b></summary><p>' + esc(l.dica) + "</p></details>";
       if (l.solucao) {
-        html += '<details class="inner" id="solucao"><summary class="sum"><b>👀 Ver solução (só depois de tentar)</b></summary>'
+        html += '<details class="inner" id="solucao"><summary class="sum"><b>👀 Ver solução da prática guiada antiga (não comprova autonomia)</b></summary>'
           + "<pre><code>" + highlight(l.solucao.texto) + "</code></pre><p>" + esc(l.solucao.nota || "") + "</p></details>";
       }
       html += "</details>";
     }
+    if (E) html += eduReflectionHTML(l.id, "recall", "9. Recuperação ativa");
+    if (E) html += eduTaskLink(E.tasks[1], "10. Transferência: resolva um problema novo");
+    if (E) html += '<p class="muted">11. Teste e registre evidências nos desafios. 12. Consulte o <button class="btn secondary mini" data-go="competencias">mapa de competências</button>. Marcar como estudada continua separado da prática.</p>';
     // Caderno de erros
     var note = state.notes[l.id] || "";
     var due = nextDue(l.id);
@@ -288,8 +380,8 @@
       + '<p class="note-saved" id="noteSaved"></p>'
       + (due ? "<p class='muted small'>Próxima revisão desta lição: <b>" + due + "</b> (revisão " + (reviewStage(l.id) + 1) + " de 3).</p>" : "")
       + "</div>";
-    html += '<div class="btnrow"><button class="btn" id="doneBtn">' + (isDone(l.id) ? "✓ Concluída — desmarcar" : "Marcar como concluída") + "</button>"
-      + (due && isDone(l.id) ? '<button class="btn secondary" id="reviewedBtn">Já revisei hoje ✓</button>' : "")
+    html += '<div class="btnrow"><button class="btn" id="doneBtn">' + (isDone(l.id) ? "✓ Estudada — desmarcar" : "Marcar como estudada") + "</button>"
+      + (due && due <= todayStr() && isDone(l.id) ? '<button class="btn secondary" id="reviewedBtn">Já revisei hoje ✓</button>' : "")
       + "</div>";
     var prev = prevLessonId(l.id), next = nextLessonId(l.id);
     html += '<div class="btnrow">'
@@ -301,13 +393,16 @@
     }
     c.innerHTML = html;
     bindGo(c);
+    if (E) bindEduReflections(l.id);
+    var oldSolution = $("solucao");
+    if (oldSolution && E) oldSolution.addEventListener("toggle", function () { if (oldSolution.open) { state.edu02.legacyHelp[l.id]=true; save(); } });
     if (P) startLessonTreino(l, P);
     $("doneBtn").addEventListener("click", function () { toggleDone(l.id); renderLesson(l.id); });
     var rb = $("reviewedBtn"); if (rb) rb.addEventListener("click", function () { markReviewed(l.id); renderLesson(l.id); });
     var nf = $("noteField");
     nf.addEventListener("input", function () {
       state.notes[l.id] = nf.value; save();
-      var s = $("noteSaved"); if (s) s.textContent = "Anotação salva neste aparelho ✓";
+      var s = $("noteSaved"); if (s) s.textContent = "Anotação atualizada. Confira se há aviso de armazenamento no topo.";
     });
     window.scrollTo(0, 0);
   }
@@ -331,16 +426,16 @@
       if (w.mini.pc) html += '<p><span class="badge pc">💻 Fazer no PC</span></p>';
       html += '<ol class="steps">' + w.mini.passos.map(function (s) { return "<li>" + esc(s) + "</li>"; }).join("") + "</ol>";
       if (w.mini.desafio) html += "<p><b>Desafio:</b> " + esc(w.mini.desafio) + "</p>";
-      html += '<div class="btnrow"><button class="btn secondary" id="miniBtn">' + (state.miniDone[w.n] ? "✓ Mini projeto concluído — desmarcar" : "Marcar mini projeto como concluído") + "</button></div></div>";
+      html += (w.licoes.every(function (l) { return l.pronto !== false; }) ? '<div class="btnrow"><button class="btn secondary" id="miniBtn">' + (state.miniDone[w.n] ? "✓ Mini projeto concluído — desmarcar" : "Marcar mini projeto como concluído") + "</button></div>" : "<p>Projeto planejado; ainda não pode ser concluído nesta versão.</p>") + "</div>";
     }
     // Prova
     if (w.quiz && w.quiz.length) {
       html += '<div class="card" id="quizCard"><h2>📝 Prova da Semana ' + w.n + " — 5 questões</h2>";
       var saved = state.quiz[w.n];
-      if (saved) html += "<p>Última nota: <b>" + saved.score + "/" + saved.total + "</b> (" + saved.date + "). Pode refazer quando quiser.</p>";
+      if (saved) html += "<p>Última nota: <b>" + saved.score + "/" + saved.total + "</b> (" + esc(saved.date) + "). Pode refazer quando quiser. " + (saved.version === 2 ? "" : "Nota histórica da versão anterior.") + "</p>";
       html += '<div id="quizBox"></div><div class="btnrow"><button class="btn" id="startQuiz">Começar a prova</button></div></div>';
     } else {
-      html += '<div class="card"><h2>📝 Prova da Semana ' + w.n + "</h2><p>A prova de 5 questões desta semana chega junto com as lições completas da semana. Peça a semana completa quando chegar nela.</p></div>";
+      html += '<div class="card"><h2>📝 Prova da Semana ' + w.n + "</h2><p>A prova ainda não está disponível. Será desenvolvida junto com as aulas desta semana.</p></div>";
     }
     html += '<div class="btnrow"><button class="btn secondary" data-go="home">← Início</button></div>';
     c.innerHTML = html; bindGo(c);
@@ -349,45 +444,43 @@
     window.scrollTo(0, 0);
   }
   function startQuiz(w) {
-    quizState[w.n] = { answers: new Array(w.quiz.length).fill(null), done: false };
+    var questions = shuffle(w.quiz).slice(0, 5);
+    var st = quizState[w.n] = { questions: questions, answers: new Array(questions.length).fill(null), done: false };
     var box = $("quizBox"); if (!box) return;
-    var html = "";
-    w.quiz.forEach(function (q, i) {
-      html += '<div class="card"><p><b>Questão ' + (i + 1) + " de " + w.quiz.length + ":</b> " + esc(q.p) + "</p>";
-      q.op.forEach(function (o, j) {
-        html += '<button class="opt" data-q="' + i + '" data-o="' + j + '">' + esc(o) + "</button>";
+    var html = "<p>Responda todas as questões. As perguntas e alternativas mudam a cada tentativa. Esta prova avalia reconhecimento, não escrita de código.</p>";
+    questions.forEach(function (q, i) {
+      html += '<div class="card"><p><b>Questão ' + (i+1) + ' de ' + questions.length + ':</b> ' + esc(q.p) + '</p>';
+      shuffle(q.op.map(function (_, j) { return j; })).forEach(function (j) {
+        html += '<button class="opt" data-q="' + i + '" data-o="' + j + '" aria-pressed="false">' + esc(q.op[j]) + '</button>';
       });
       html += '<p class="muted small quiz-exp hidden" data-exp="' + i + '"></p></div>';
     });
-    html += '<div class="btnrow"><button class="btn" id="finishQuiz">Ver minha nota</button></div><p id="quizResult"></p>';
+    html += '<div class="btnrow"><button class="btn" id="finishQuiz">Ver minha nota</button></div><p id="quizResult" role="status"></p>';
     box.innerHTML = html;
     box.querySelectorAll(".opt").forEach(function (btn) {
       btn.addEventListener("click", function () {
-        var qi = parseInt(btn.getAttribute("data-q"), 10), oi = parseInt(btn.getAttribute("data-o"), 10);
-        var st = quizState[w.n]; if (st.answers[qi] !== null) return; // uma chance por questão
+        if (st.done) return;
+        var qi = +btn.dataset.q, oi = +btn.dataset.o;
         st.answers[qi] = oi;
-        var q = w.quiz[qi];
-        var card = btn.closest(".card");
-        card.querySelectorAll(".opt").forEach(function (b) {
-          var bj = parseInt(b.getAttribute("data-o"), 10);
-          if (bj === q.certa) b.classList.add("correct");
-          if (bj === oi && oi !== q.certa) b.classList.add("wrong");
-          b.disabled = true;
-        });
-        var exp = card.querySelector("[data-exp]");
-        exp.textContent = (oi === q.certa ? "✓ Certo! " : "✗ Não foi dessa vez. ") + q.exp;
-        exp.classList.remove("hidden");
+        btn.closest(".card").querySelectorAll(".opt").forEach(function (b) { b.setAttribute("aria-pressed", String(b === btn)); b.classList.toggle("selected", b === btn); });
       });
     });
     $("finishQuiz").addEventListener("click", function () {
-      var st = quizState[w.n];
-      var score = 0;
-      st.answers.forEach(function (a, i) { if (a === w.quiz[i].certa) score++; });
-      state.quiz[w.n] = { score: score, total: w.quiz.length, date: todayStr() };
-      save();
-      var msg = score === w.quiz.length ? "Perfeito! Você dominou esta semana. 🎉" : score >= 3 ? "Muito bem! Revise as questões que errou e siga para a próxima semana." : "Vale revisar a semana e refazer a prova — errar aqui é o jeito mais rápido de aprender.";
-      $("quizResult").innerHTML = "<b>Sua nota: " + score + "/" + w.quiz.length + "</b><br>" + msg;
-      window.scrollTo(0, document.body.scrollHeight);
+      if (st.done) return;
+      if (st.answers.includes(null)) { $("quizResult").textContent = "Responda todas as questões antes de concluir."; return; }
+      st.done = true;
+      var score = st.answers.filter(function (a,i) { return a === questions[i].certa; }).length;
+      questions.forEach(function (q,i) {
+        box.querySelectorAll('[data-q="' + i + '"]').forEach(function (b) {
+          var j = +b.dataset.o; b.disabled = true;
+          if (j === q.certa) { b.classList.add("correct"); b.textContent += " ✓ Correta"; }
+          else if (j === st.answers[i]) { b.classList.add("wrong"); b.textContent += " ✗ Sua resposta"; }
+        });
+        var exp = box.querySelector('[data-exp="' + i + '"]'); exp.textContent = q.exp; exp.classList.remove("hidden");
+      });
+      state.quiz[w.n] = { score: score, total: questions.length, date: todayStr(), version: 2 }; save();
+      $("finishQuiz").disabled = true;
+      $("quizResult").textContent = "Sua nota: " + score + "/" + questions.length + ". " + (score === questions.length ? "Todos os itens corretos. Agora escreva e teste uma mecânica sem consultar a solução." : "Revise os erros e tente novamente. A prova não mede domínio de programação.");
     });
   }
 
@@ -440,7 +533,7 @@
     if (flashState.idx >= cards.length) flashState.idx = 0;
     var card = cards[deck.order[flashState.idx]];
     var html = "<h1>🃏 Flashcards</h1><p class='muted'>Toque no cartão para virar. Tente responder antes de virar — é assim que a memória fica forte.</p>";
-    html += '<label for="flashWeek">Filtrar por semana</label><select id="flashWeek" style="width:100%;background:#1c212b;border:1px solid #2a3140;border-radius:10px;padding:12px;min-height:48px"><option value="all">Todas as semanas</option><option value="1">Semana 1</option><option value="2">Semana 2</option><option value="3">Semana 3</option></select>';
+    html += '<label for="flashWeek">Filtrar por semana</label><select id="flashWeek" style="width:100%;background:#1c212b;border:1px solid #2a3140;border-radius:10px;padding:12px;min-height:48px"><option value="all">Todas as semanas</option>' + Array.from(new Set(allCards().map(function (x) { return x.week; }))).map(function (w) { return '<option value="' + w + '">Semana ' + w + '</option>'; }).join('') + '</select>';
     html += '<p class="muted">Cartão ' + (flashState.idx + 1) + " de " + cards.length + " • " + esc(card.lesson) + "</p>";
     html += '<button class="flash" id="flashCard"><span class="q">' + (flashState.flipped ? esc(card.a) : esc(card.q)) + '</span><span class="muted small">' + (flashState.flipped ? "Resposta — toque para ver a pergunta" : "Pergunta — toque para ver a resposta") + "</span></button>";
     html += '<div class="btnrow"><button class="btn secondary" id="flashPrev">← Anterior</button><button class="btn" id="flashNext">Próximo →</button><button class="btn secondary" id="flashShuffle">Embaralhar</button></div>';
@@ -475,21 +568,31 @@
   function renderProgresso() {
     var c = $("content");
     var ready = readyLessons(), done = ready.filter(function (l) { return isDone(l.id); }).length;
-    var html = "<h1>💾 Seu progresso</h1><p>" + done + " de " + ready.length + " lições prontas concluídas. O progresso fica salvo neste aparelho. Use a exportação para levar do PC para o iPhone (e vice-versa).</p>";
-    html += '<div class="card"><h2>Exportar progresso</h2><p class="muted small">Copie o código abaixo ou baixe o arquivo. Ele contém lições concluídas, revisões, notas do caderno, notas das provas, pontos (XP), sequência e histórico de treino — nada mais.</p>'
-      + '<textarea id="exportBox" readonly></textarea>'
-      + '<div class="btnrow"><button class="btn" id="copyBtn">Copiar código</button><button class="btn secondary" id="dlBtn">Baixar arquivo JSON</button></div><p class="note-saved" id="copyMsg"></p></div>';
+    var html = "<h1>💾 Seu progresso</h1><p>" + done + " de " + ready.length + " lições prontas estudadas. O progresso fica salvo neste aparelho. Use a exportação para levar do PC para o iPhone (e vice-versa).</p>";
+    html += '<div class="card"><h2>Exportar progresso</h2><p class="muted small">Copie o código abaixo ou baixe o arquivo. Ele contém lições estudadas, revisões, notas do caderno, notas das provas, pontos (XP), sequência, histórico de treino, rascunhos, tentativas, dicas e evidências autodeclaradas.</p>'
+      + '<textarea id="exportBox" aria-label="JSON do progresso atual" readonly></textarea>'
+      + '<div class="btnrow"><button class="btn" id="copyBtn">Copiar código</button><button class="btn secondary" id="dlBtn">Baixar arquivo JSON</button></div><p class="note-saved" id="copyMsg" role="status"></p></div>';
     html += '<div class="card"><h2>Importar progresso</h2><p class="muted small">Cole o código exportado de outro aparelho, ou escolha o arquivo JSON. Isso substitui o progresso deste aparelho — exporte antes, por segurança.</p>'
-      + '<textarea id="importBox" placeholder="Cole aqui o código exportado…"></textarea>'
-      + '<div class="btnrow"><button class="btn" id="importBtn">Importar código colado</button><label class="btn secondary" for="importFile" style="display:inline-flex;align-items:center;justify-content:center;cursor:pointer">Escolher arquivo JSON</label><input type="file" id="importFile" accept=".json,application/json" class="hidden"></div>'
-      + '<p class="note-saved" id="importMsg"></p></div>';
+      + '<textarea id="importBox" aria-label="JSON do progresso a importar" placeholder="Cole aqui o código exportado…"></textarea>'
+      + '<div class="btnrow"><button class="btn" id="importBtn">Importar código colado</button><button class="btn secondary" id="pickImportFile" type="button">Escolher arquivo JSON</button><input type="file" id="importFile" accept=".json,application/json" class="hidden"></div>'
+      + '<p class="note-saved" id="importMsg" role="status"></p></div>';
     html += '<div class="card"><h2>Recomeçar do zero</h2><p class="muted small">Apaga todo o progresso, notas e provas deste aparelho. Não dá para desfazer — exporte antes se quiser guardar.</p><div class="btnrow"><button class="btn secondary" id="resetBtn">Apagar todo o progresso</button></div></div>';
     c.innerHTML = html;
     $("exportBox").value = JSON.stringify(state, null, 2);
-    $("copyBtn").addEventListener("click", function () {
-      var box = $("exportBox"); box.select();
-      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(box.value).then(function () { $("copyMsg").textContent = "Código copiado ✓ — cole no outro aparelho, em Importar progresso."; });
-      else { document.execCommand("copy"); $("copyMsg").textContent = "Código copiado ✓"; }
+    if (storageWarning) {
+      var raw = ""; try { raw = localStorage.getItem(KEY) || ""; } catch (e) {}
+      var warn = document.createElement("div"); warn.className = "callout"; warn.textContent = storageWarning;
+      if (raw) { var label = document.createElement("p"); label.textContent = "Cópia original (não alterada):"; warn.appendChild(label); var field = document.createElement("textarea"); field.value = raw; field.readOnly = true; warn.appendChild(field); }
+      c.prepend(warn);
+    }
+    $("copyBtn").addEventListener("click", async function () {
+      var box = $("exportBox"), msg = $("copyMsg");
+      box.focus(); box.select();
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) await navigator.clipboard.writeText(box.value);
+        else if (!document.execCommand("copy")) throw new Error("Cópia indisponível");
+        msg.textContent = "Código copiado ✓ — cole no outro aparelho, em Importar progresso.";
+      } catch (_) { msg.textContent = "Texto selecionado. Use Ctrl+C ou Copiar no menu do dispositivo."; }
     });
     $("dlBtn").addEventListener("click", function () {
       var blob = new Blob([JSON.stringify(state, null, 2)], { type: "application/json" });
@@ -500,19 +603,27 @@
       try {
         var s = JSON.parse(text);
         if (!s || typeof s !== "object" || !s.completed) throw new Error("formato");
-        state = ensure(s);
-        save(); renderSidebar(); renderProgresso();
+        var candidate = ensure(s);
+        if (!confirm("Substituir o progresso atual? Exporte antes se precisar guardá-lo.")) return;
+        var previous = state;
+        state = candidate;
+        if (!save(true)) { state = previous; throw new Error("Falha ao salvar"); }
+        renderSidebar(); renderProgresso();
         $("importMsg").textContent = "Progresso importado ✓ — confira no início.";
-      } catch (e) { $("importMsg").textContent = "Não consegui ler esse código. Confira se copiou o texto inteiro, do começo ao fim."; }
+      } catch (e) { $("importMsg").textContent = "Não foi possível importar. Confira o formato e o armazenamento; o progresso anterior não foi substituído."; }
     }
     $("importBtn").addEventListener("click", function () { doImport($("importBox").value); });
+    $("pickImportFile").addEventListener("click", function () { $("importFile").click(); });
     $("importFile").addEventListener("change", function (e) {
       var f = e.target.files[0]; if (!f) return;
-      var r = new FileReader(); r.onload = function () { doImport(String(r.result)); }; r.readAsText(f);
+      e.target.value = "";
+      var r = new FileReader(); r.onload = function () { if ($("importMsg")) doImport(String(r.result)); };
+      r.onerror = function () { var msg = $("importMsg"); if (msg) msg.textContent = "Não foi possível ler o arquivo. Tente novamente."; };
+      r.readAsText(f);
     });
     $("resetBtn").addEventListener("click", function () {
       if (confirm("Apagar todo o progresso, notas e provas deste aparelho?")) {
-        state = blank(); save(); renderSidebar(); renderProgresso();
+        var previous = state; state = blank(); if (!save(true)) state = previous; renderSidebar(); renderProgresso();
       }
     });
   }
@@ -564,6 +675,7 @@
   // Registra o resultado de um exercício: atualiza a caixa de repetição e dá XP.
   function record(id, firstTry, revealed) {
     var e = state.ex[id] || { box: 0, ok: 0, err: 0, last: null, due: null };
+    e.revealed = (numOK(e.revealed) ? e.revealed : 0) + (revealed ? 1 : 0);
     if (firstTry) { e.box = Math.min(e.box + 1, LEITNER.length - 1); e.ok++; } else { e.box = 0; e.err++; }
     e.last = todayStr(); e.due = addDays(e.last, LEITNER[e.box]);
     state.ex[id] = e;
@@ -572,17 +684,17 @@
     return gain;
   }
 
-  // Compara o que foi digitado com as respostas aceitas, ignorando espaços extras,
-  // quebras de linha e aspas "curvas" (o teclado do iPhone troca " por “ ”).
+  // Validação didática: compara tokens, não executa C++. Mantém limites de tokens e literais.
   function normCode(s) {
-    s = String(s == null ? "" : s)
-      .replace(/[“”„]/g, '"').replace(/[‘’]/g, "'")
-      .replace(/—/g, "--").replace(/–/g, "-").replace(/ /g, " ");
-    var lits = [];
-    s = s.replace(/"(?:[^"\\]|\\.)*"/g, function (m) { lits.push(m); return "\u0001" + (lits.length - 1) + "\u0002"; });
-    s = s.replace(/\s+/g, " ").trim();
-    s = s.replace(/ ?([=(){};,+*\/%<>!&|\[\]]) ?/g, "$1");
-    return s.replace(/\u0001(\d+)\u0002/g, function (m, i) { return lits[+i]; });
+    var source = String(s == null ? "" : s).trim();
+    var include = source.match(/^#[ \t]*include[ \t]*(<[^>\r\n]+>)$/);
+    if (include) return JSON.stringify(["#include", include[1]]);
+    // The curated exercises use ordinary string/character literals, basic operators and comments.
+    // Unsupported syntax is never inferred to be a valid alternative.
+    var tokens = source.match(/\/\/[^\r\n]*|\/\*[\s\S]*?\*\/|"(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|[A-Za-z_][A-Za-z_0-9]*|(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?[fFuUlL]*|<<=|>>=|::|<<|>>|\+\+|--|&&|\|\||==|!=|<=|>=|\+=|-=|\*=|\/=|%=|->|[^\s]/g) || [];
+    // Preserve preprocessor and comment line boundaries; examples with these are compared literally by line.
+    if (/^\s*#|\/\//m.test(source)) return JSON.stringify([source.replace(/\r\n/g,"\n").split("\n").map(function (l) { return l.trim(); })]);
+    return JSON.stringify(tokens);
   }
   function countOf(txt, re) { return (String(txt).match(re) || []).length; }
   function checkTyped(txt, ex) {
@@ -594,12 +706,12 @@
     }
     for (i = 0; i < list.length; i++) {
       a = list[i];
-      if (a.replace(/;/g, "") === u.replace(/;/g, "")) return { ok: false, msg: "Quase! Confira os pontos e vírgulas (;): quase todo comando termina com um." };
+      if (a.replace(/;/g, "") === u.replace(/;/g, "")) return { ok: false, msg: "Confira os pontos e vírgulas (;). Declarações e expressões precisam deles; blocos normalmente não." };
     }
     if (countOf(txt, /["“”]/g) % 2 === 1) return { ok: false, msg: "Confira as aspas: todo texto abre e fecha com aspas duplas." };
     if (countOf(txt, /\(/g) !== countOf(txt, /\)/g)) return { ok: false, msg: "Confira os parênteses: cada ( precisa de um )." };
     if (countOf(txt, /\{/g) !== countOf(txt, /\}/g)) return { ok: false, msg: "Confira as chaves: cada { precisa de um }." };
-    return { ok: false, msg: "Ainda não é isso. Releia o que foi pedido e confira cada símbolo." };
+    return { ok: false, msg: "A resposta não coincide com os modelos cadastrados. Pode ser outra solução válida; teste em um compilador real. Confira os símbolos e as aspas retas." };
   }
   window.CSZ = { normCode: normCode, checkTyped: checkTyped };
 
@@ -627,7 +739,7 @@
       note: function (msg) { fb.className = "ex-fb"; fb.textContent = msg; },
       right: function () {
         if (finished) return; attempts++;
-        fb.className = "ex-fb ok"; fb.innerHTML = "✓ Certo! " + esc(ex.exp || "");
+        fb.className = "ex-fb ok"; fb.innerHTML = (ex.t === "digitar" ? "✓ Compatível com a resposta-modelo (não compilado). " : "✓ Certo! ") + esc(ex.exp || "");
         finish(false);
       },
       wrong: function (msg, revealFn) {
@@ -781,11 +893,11 @@
 
     digitar: function (ex, api) {
       var rows = Math.max(2, ex.aceita[0].split("\n").length + 1);
-      api.body.innerHTML = '<textarea class="ex-input" rows="' + rows + '" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" aria-label="Escreva o código aqui" placeholder="Escreva aqui, você mesma…"></textarea>'
+      api.body.innerHTML = '<textarea class="ex-input" rows="' + rows + '" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" aria-label="Escreva o código aqui" placeholder="Escreva o seu código aqui…"></textarea><p class="muted small">Comparação com respostas-modelo, sem compilação. Uma solução diferente pode ser válida. Teste no Visual Studio.</p>'
         + (ex.dica ? '<details class="inner"><summary class="sum"><b>💡 Dica</b></summary><p>' + esc(ex.dica) + "</p></details>" : "");
       var ta = api.body.querySelector("textarea");
       function showOut() {
-        if (ex.saida) api.body.insertAdjacentHTML("beforeend", '<div class="term"><div class="term-h">Resultado no terminal</div><pre>' + esc(ex.saida) + "</pre></div>");
+        if (ex.saida) api.body.insertAdjacentHTML("beforeend", '<div class="term"><div class="term-h">Saída esperada (ilustrativa, não executada)</div><pre>' + esc(ex.saida) + "</pre></div>");
       }
       addBtn(api.act, "Conferir", "", function () {
         if (!ta.value.trim()) return api.note("Escreva o código primeiro e depois confira.");
@@ -825,7 +937,7 @@
     var msg = pct === 100 ? "Perfeito! Tudo de primeira. 🎉"
       : pct >= 60 ? "Muito bom! O que você errou volta no aquecimento para fixar."
       : "Tudo bem errar: é assim que a memória aprende. Os que você errou voltam no aquecimento.";
-    return "<h3>" + titulo + "</h3><p>Acertos de primeira: <b>" + r.firsts + "/" + r.total + "</b></p>"
+    return "<h3>" + titulo + "</h3><p>Acertos de primeira: <b>" + r.firsts + "/" + r.total + "</b> · Respostas reveladas: " + r.revealed + "</p><p>XP não comprova domínio de programação.</p>"
       + '<p class="xp-gain">+' + (r.gain + bonus) + " XP" + (bonus ? " (com bônus de " + bonus + ")" : "") + '</p><p class="muted">' + msg + "</p>";
   }
 
@@ -841,7 +953,7 @@
         var next = nextLessonId(l.id);
         host.innerHTML = summaryHtml(r, bonus, "🎉 Treino completo!") + '<div class="btnrow" id="trBtns"></div>';
         var row = $("trBtns");
-        if (!isDone(l.id)) addBtn(row, "Marcar lição como concluída ✓", "", function () { toggleDone(l.id); renderLesson(l.id); });
+        if (!isDone(l.id)) addBtn(row, "Marcar lição como estudada ✓", "", function () { toggleDone(l.id); renderLesson(l.id); });
         addBtn(row, "Refazer treino", "secondary", begin);
         if (next) addBtn(row, "Próxima lição →", "secondary", function () { go("licao/" + next); });
       } });
@@ -950,81 +1062,114 @@
   }
 
   // ---- Desafio relâmpago: 60 segundos de perguntas rápidas ----
-  function stopRelampago() { if (relTimer) { clearInterval(relTimer); relTimer = null; } }
+  var relSession = 0;
+  function stopRelampago() { relSession++; if (relTimer !== null) { clearInterval(relTimer); relTimer = null; } }
   function renderRelampago() {
-    var c = $("content");
-    c.innerHTML = '<h1>⚡ Desafio relâmpago</h1><p class="muted">Você tem 60 segundos para acertar o máximo de perguntas. Acertou: ganha um ponto. Errou: o app mostra a certa e segue. Seu recorde: <b>' + state.best + "</b>.</p>"
-      + '<div class="card" id="relHost"><div class="btnrow"><button class="btn" id="relStart">Começar (60 s)</button></div></div>';
-    $("relStart").addEventListener("click", startRelampago);
+    var c = $("content"), untimed=EDU08.untimed();
+    c.innerHTML = '<h1>⚡ Desafio relâmpago</h1><p class="muted">'+(untimed?'Responda 10 perguntas no seu ritmo. Confira a resposta antes de avançar. O recorde cronometrado não será alterado.':'Você tem 60 segundos para acertar o máximo de perguntas. Confira o feedback e avance manualmente. Recorde: <b>'+state.best+'</b>.')+'</p><div class="card" id="relHost"><div class="btnrow"><button class="btn" id="relStart">'+(untimed?'Começar sem tempo':'Começar (60 s)')+'</button><button class="btn secondary" data-go="acessibilidade">Alterar ritmo</button></div></div>';
+    $("relStart").addEventListener("click", startRelampago);bindGo(c);
   }
   function startRelampago() {
-    var host = $("relHost");
-    var pool = allExercises().filter(function (x) { return x.ex.t === "quiz"; });
-    var seen = pool.filter(function (x) { return state.treino[x.lesson.id] || isDone(x.lesson.id); });
-    if (seen.length >= 8) pool = seen;
-    if (!pool.length) { host.innerHTML = "<p>Ainda não há perguntas.</p>"; return; }
-    pool = shuffle(pool);
-    var i = 0, score = 0, wrong = 0, left = 60;
-    host.innerHTML = '<div class="rel-top"><span id="relScore">⭐ 0</span><span id="relTime" class="rel-time">60</span></div>'
-      + '<div class="progressbar"><span id="relBar" style="width:100%"></span></div><div id="relQ"></div>';
-    function q() {
-      if (i >= pool.length) { pool = shuffle(pool); i = 0; }
-      var ex = pool[i++].ex, box = $("relQ"); if (!box) return;
-      var order = ex.op.map(function (_, k) { return k; });
-      if (!ex.fixo) order = shuffle(order);
-      var html = '<p class="ex-p"><b>' + esc(ex.p) + "</b></p>" + (ex.cod ? "<pre><code>" + highlight(ex.cod) + "</code></pre>" : "");
-      order.forEach(function (k) { html += '<button class="opt" data-k="' + k + '">' + esc(ex.op[k]) + "</button>"; });
-      box.innerHTML = html;
-      var locked = false;
-      box.querySelectorAll(".opt").forEach(function (b) {
-        b.addEventListener("click", function () {
-          if (locked) return; locked = true;
-          var ok = +b.getAttribute("data-k") === ex.certa;
-          if (ok) { score++; b.classList.add("correct"); }
-          else {
-            wrong++; b.classList.add("wrong");
-            box.querySelectorAll(".opt").forEach(function (o) { if (+o.getAttribute("data-k") === ex.certa) o.classList.add("correct"); });
-          }
-          var sc = $("relScore"); if (sc) sc.textContent = "⭐ " + score;
-          setTimeout(function () { if (relTimer) q(); }, ok ? 350 : 1100);
-        });
-      });
+    stopRelampago();var session=relSession,host=$("relHost"),untimed=EDU08.untimed();
+    var pool=allExercises().filter(function(x){return x.ex.t==="quiz";});
+    var seen=pool.filter(function(x){return state.treino[x.lesson.id]||isDone(x.lesson.id);});
+    if(seen.length>=8)pool=seen;if(!pool.length){host.innerHTML="<p>Ainda não há perguntas.</p>";return;}
+    pool=shuffle(pool);var total=Math.min(10,pool.length),i=0,score=0,wrong=0,deadline=Date.now()+60000;
+    host.innerHTML='<div class="rel-top"><span id="relScore">Acertos: 0</span><span id="relTime" class="rel-time">'+(untimed?'Sem cronômetro':'60 s')+'</span></div>'+(untimed?'':'<div class="progressbar" aria-hidden="true"><span id="relBar" style="width:100%"></span></div>')+'<div id="relQ"></div><p id="rel-feedback" role="status"></p><button class="btn secondary" id="relNext" disabled>Próxima pergunta</button>';
+    function q(){if(session!==relSession)return;if(untimed&&i>=total){end();return;}if(i>=pool.length){pool=shuffle(pool);i=0;}
+      var ex=pool[i++].ex,box=$("relQ");if(!box)return;var order=ex.op.map(function(_,k){return k;});if(!ex.fixo)order=shuffle(order);
+      var html=(untimed?'<p>Pergunta '+i+' de '+total+'</p>':'')+'<p class="ex-p" tabindex="-1"><b>'+esc(ex.p)+'</b></p>'+(ex.cod?'<pre><code>'+highlight(ex.cod)+'</code></pre>':'');
+      order.forEach(function(k){html+='<button class="opt" data-k="'+k+'">'+esc(ex.op[k])+'</button>';});box.innerHTML=html;$("rel-feedback").textContent='';$("relNext").disabled=true;$("relNext").textContent=untimed&&i===total?'Finalizar prática':'Próxima pergunta';box.querySelector('.ex-p').focus();
+      var locked=false;box.querySelectorAll('.opt').forEach(function(b){b.addEventListener('click',function(){if(locked||session!==relSession)return;if(!untimed&&Date.now()>=deadline){end();return;}locked=true;var ok=+b.dataset.k===ex.certa;if(ok){score++;}else{wrong++;b.classList.add('wrong');}
+        box.querySelectorAll('.opt').forEach(function(o){o.disabled=true;if(+o.dataset.k===ex.certa)o.classList.add('correct');});$("relScore").textContent='Acertos: '+score;$("rel-feedback").textContent=ok?'Correta.':'Incorreta. Resposta correta: '+ex.op[ex.certa];$("relNext").disabled=false;$("relNext").focus();});});
     }
-    function end() {
-      stopRelampago();
-      var novo = score > state.best; if (novo) state.best = score;
-      var gain = score * 2; state.xp += gain; touchStreak(); save();
-      host.innerHTML = "<h2>⏱ Tempo!</h2><p>Você acertou <b>" + score + "</b> e errou <b>" + wrong + "</b>. "
-        + (novo ? "🏆 <b>Novo recorde!</b>" : "Seu recorde: <b>" + state.best + "</b>.") + '</p><p class="xp-gain">+' + gain + ' XP</p>'
-        + '<div class="btnrow" id="relBtns"></div>';
-      addBtn($("relBtns"), "Jogar de novo", "", startRelampago);
-      addBtn($("relBtns"), "Voltar ao início", "secondary", function () { go("home"); });
-    }
-    relTimer = setInterval(function () {
-      left--;
-      var t = $("relTime"); if (t) t.textContent = left;
-      var bar = $("relBar"); if (bar) bar.style.width = (left / 60 * 100) + "%";
-      if (left <= 0) end();
-    }, 1000);
+    function end(){if(session!==relSession)return;stopRelampago();var novo=!untimed&&score>state.best;if(novo)state.best=score;var gain=score*2;state.xp+=gain;touchStreak();save();host.innerHTML='<h2 tabindex="-1">'+(untimed?'Prática concluída':'Tempo encerrado')+'</h2><p>Você acertou <b>'+score+'</b> e errou <b>'+wrong+'</b>. '+(untimed?'Recorde cronometrado preservado.':novo?'Novo recorde!':'Seu recorde: '+state.best)+'</p><p class="xp-gain">+'+gain+' XP</p><div class="btnrow" id="relBtns"></div>';addBtn($("relBtns"),"Jogar de novo","",startRelampago);addBtn($("relBtns"),"Voltar ao início","secondary",function(){go("home");});host.querySelector('h2').focus();}
+    $("relNext").onclick=q;
+    if(!untimed)relTimer=setInterval(function(){var left=Math.max(0,Math.ceil((deadline-Date.now())/1000));if(session!==relSession)return;$("relTime").textContent=left+' s';$("relBar").style.width=(left/60*100)+'%';if(!left)end();},250);
     q();
   }
 
+  // ---------- CPP-EDU-02: learning path, structured coach, and evidence ----------
+  function eduDashboard() {
+    var x=EDU02.stats(state.edu02);
+    return '<div class="card edu-panel"><h2>Prática e autonomia</h2><div class="edu-metrics"><div><b>'+x.attempted+'/'+EDU02.tasks.length+'</b><span>desafios tentados</span></div><div><b>'+x.verified+'</b><span>práticas autodeclaradas</span></div><div><b>'+x.independent+'</b><span>sem dicas ou ajuda declarada</span></div><div><b>'+x.assisted+'</b><span>com ajuda</span></div></div><p class="muted">Estes resultados são autodeclarados. Os testes reais do laboratório ficam separados no mapa de competências. XP e provas antigas não contam como domínio.</p><div class="btnrow"><button class="btn" data-go="pensar2">Praticar raciocínio</button><button class="btn secondary" data-go="competencias">Ver competências</button></div></div>';
+  }
+  function eduIntro(e) {
+    return '<div class="card edu-panel"><h2>1. Por que isso existe?</h2><p>'+esc(e.why)+'</p><h3>2. Entenda o fluxo</h3><div class="edu-flow">'+e.visual.map(function(v,i){return (i?' <span aria-hidden="true">→</span> ':'')+'<span class="edu-node">'+esc(v)+'</span>';}).join('')+'</div><h3>3. Sintaxe e significado</h3><p>'+esc(e.syntax)+'</p></div>';
+  }
+  function eduTaskLink(t,label) {
+    return '<div class="card edu-panel"><h2>'+esc(label)+'</h2><h3>'+esc(t.title)+'</h3><p class="edu-preserve">'+esc(t.prompt)+'</p><p class="muted">'+esc(EDU02.status(state.edu02.tasks[t.id]))+'</p><button class="btn" data-go="pratica2/'+t.id+'">Abrir desafio e escrever</button></div>';
+  }
+  function eduReflectionHTML(id,kind,label) {
+    var q=EDU02_LESSONS[id][kind], key=id+'.'+kind, r=state.edu02.reflections[key]||EDU02.freshReflection();
+    return '<div class="card edu-panel"><h2>'+esc(label)+'</h2><p class="edu-preserve">'+esc(q.question)+'</p><label for="edu-ref-'+kind+'">Escreva sua resposta antes de conferir</label><textarea id="edu-ref-'+kind+'" maxlength="20000" rows="3" spellcheck="false">'+esc(r.answer)+'</textarea><button class="btn secondary" id="edu-reveal-'+kind+'" '+(r.revealed?'disabled':'')+'>Registrar resposta e conferir</button><div class="edu-feedback" id="edu-fb-'+kind+'" aria-live="polite">'+(r.revealed?'<p><b>Sua tentativa antes da resposta:</b></p><pre>'+esc(r.snapshot)+'</pre><p><b>Resposta explicada:</b> '+esc(q.answer)+'</p><p>Compare por conta própria. Isso não é uma correção automática.</p>':'')+'</div></div>';
+  }
+  function bindEduReflections(id) {
+    ['prediction','debug','recall'].forEach(function(kind){
+      var key=id+'.'+kind, box=$('edu-ref-'+kind), btn=$('edu-reveal-'+kind), fb=$('edu-fb-'+kind); if(!box||!btn||!fb)return;
+      function r(){return state.edu02.reflections[key]||(state.edu02.reflections[key]=EDU02.freshReflection());}
+      box.addEventListener('input',function(){r().answer=box.value;save();});
+      btn.addEventListener('click',function(){var v=r();v.answer=box.value;if(!v.answer.trim()){fb.textContent='Escreva uma tentativa primeiro.';return;} if(v.revealed)return;v.snapshot=v.answer;v.revealed=true;save();btn.disabled=true;fb.innerHTML='<p><b>Sua tentativa:</b></p><pre>'+esc(v.snapshot)+'</pre><p><b>Resposta explicada:</b> '+esc(EDU02_LESSONS[id][kind].answer)+'</p><p>Compare por conta própria; não há correção automática.</p>';});
+    });
+  }
+  function renderEduCatalog(coach) {
+    var c=$('content'), html='<h1>'+(coach?'Professor de C++':'Aprender a pensar como programador')+'</h1><p>'+(coach?'Orientação estruturada, sem IA conectada: tente, receba perguntas específicas e avance uma dica por vez.':'Antes de escrever, identifique dados, regras, entradas, saídas e casos de teste. Os desafios abaixo praticam essa sequência.')+'</p><div class="card"><h2>O método</h2><ol class="steps"><li>Descreva o problema em suas palavras.</li><li>Identifique dados e estado.</li><li>Defina regras e caminhos.</li><li>Escreva pseudocódigo.</li><li>Implemente e teste.</li><li>Explique por que funciona e tente outra situação.</li></ol></div>';
+    readyLessons().forEach(function(l){var e=EDU02_LESSONS[l.id];if(!e)return;html+='<div class="card"><h2>'+esc(l.id+' · '+l.titulo)+'</h2><p>'+esc(e.why)+'</p><div class="btnrow"><button class="btn secondary" data-go="licao/'+l.id+'">Revisar aula</button></div>'; e.tasks.forEach(function(t){html+='<div class="edu-listitem"><b>'+esc(t.title)+'</b><span class="muted">'+esc(EDU02.status(state.edu02.tasks[t.id]))+'</span><button class="btn secondary" data-go="pratica2/'+t.id+'">'+(coach?'Receber orientação':'Resolver desafio')+'</button></div>';});html+='</div>';});
+    c.innerHTML=html;bindGo(c);window.scrollTo(0,0);
+  }
+  function renderEduCompetencies() {
+    var c=$('content'), html='<h1>Mapa de competências</h1>'+eduDashboard()+'<p>Os resultados de execução real no auxiliar local são apresentados separadamente. Não há status “domínio comprovado”. Uma tentativa independente é uma evidência autodeclarada, não certificação. Dicas e soluções vistas ficam registradas. O histórico antigo continua disponível, mas não é convertido em evidências.</p>';
+    readyLessons().forEach(function(l){var e=EDU02_LESSONS[l.id];if(!e)return;var a=e.tasks.map(function(t){return state.edu02.tasks[t.id];});var status=a.every(function(r){return r&&EDU02.independent(r);})?'Prática e transferência autodeclaradas sem ajuda registrada':a.every(function(r){return r&&r.evidence;})?'Prática e transferência com ajuda':a.some(function(r){return r&&r.evidence;})?'Prática parcial':a.some(function(r){return r&&r.attempts;})?'Em prática':isDone(l.id)?'Estudado, prática pendente':'Não estudado / sem tentativa';var next=EDU02.recommended(state.edu02,l.id);html+='<div class="card"><h3>'+esc(l.id+' · '+l.titulo)+'</h3><p><b>'+esc(status)+'</b></p><p>'+e.tasks.map(function(t){return esc(t.title+': '+EDU02.status(state.edu02.tasks[t.id])+(t.kind==='cpp'?' · '+EDU03.summary(state.edu03,t.id,state.edu02.tasks[t.id]):''));}).join('<br>')+'</p>'+ (next?'<button class="btn secondary" data-go="pratica2/'+next+'">Próxima prática recomendada</button>':'<button class="btn secondary" data-go="licao/'+l.id+'">Revisar aula</button>')+'</div>';});
+    c.innerHTML=html;bindGo(c);window.scrollTo(0,0);
+  }
+  function renderEduTask(id,keepScroll) {
+    var c=$('content'), t=Object.prototype.hasOwnProperty.call(EDU02.lookup,id)?EDU02.lookup[id]:null;
+    if(!t){c.innerHTML='<h1>Desafio não encontrado</h1><button class="btn" data-go="pensar2">Voltar</button>';bindGo(c);return;}
+    var r=EDU02.get(state.edu02,id), lessonId=id.split('.').slice(0,2).join('.'), e=EDU02_LESSONS[lessonId];
+    var html='<p class="muted">Aula '+esc(lessonId)+' · '+(id.endsWith('.transfer')?'Transferência':'Prática principal')+'</p><h1>'+esc(t.title)+'</h1><div class="card edu-panel"><p class="edu-preserve">'+esc(t.prompt)+'</p><p><b>Critério:</b> '+(t.kind==='cpp'?'Escreva um programa C++ completo, compile no PC e teste cada caso.':t.kind==='ue'?'Implemente no projeto Unreal Engine 5, compile com UBT e teste no editor ou no executável conforme o enunciado. Registre o código, os assets e os resultados reais.':'Descreva seus passos e simule os casos; '+(t.kind==='setup'?'execute a instalação e o projeto no PC.':'não é necessário C++ nesta atividade.'))+'</p><p class="muted">'+(t.kind==='ue'?'A Unreal Engine não é executada pelo auxiliar local. No iPhone, salve seu planejamento e código; deixe a prática pendente até testar no PC.':'O auxiliar local pode compilar e testar C++ no PC. A prática manual continua disponível. Soluções alternativas são aceitas pelos testes de saída, mas você precisa conferir as regras e os requisitos.')+'</p><h3>Planeje antes de escrever</h3><p>Que dados existem? Qual é a regra? Que resultado cada entrada deve produzir? Explique suas escolhas antes de testar.</p><label for="edu-draft">'+(t.kind==='cpp'?'Seu código C++':t.kind==='ue'?'Seu código Unreal / configuração de assets / registro':'Sua resposta / registro')+'</label><textarea class="edu-editor" id="edu-draft" rows="12" maxlength="20000" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off">'+esc(r.draft)+'</textarea><p class="muted" id="edu-save" aria-live="polite">Rascunho local · tentativas registradas: '+r.attempts+'</p><div class="btnrow"><button class="btn" id="edu-submit">Registrar tentativa</button><button class="btn secondary" id="edu-copy">Copiar rascunho</button></div><p id="edu-msg" aria-live="polite"></p></div>';
+    html+='<div class="card edu-panel"><h2>Professor: dicas progressivas</h2><p class="muted">Registre uma tentativa antes de pedir ajuda. A ajuda vista fica registrada mesmo após sair da tela ou recomeçar. A quinta dica revela '+(t.kind==='ue'?'um roteiro de implementação com trecho de referência.':'a solução completa.')+'</p>';
+    for(var i=0;i<Math.min(r.hint,4);i++)html+='<p><b>Dica '+(i+1)+':</b> '+esc(t.hints[i])+'</p>';
+    if(r.hint===5)html+='<h3>'+ (t.kind==='ue'?'Roteiro de referência':'Solução explicada') +'</h3><pre><code>'+esc(t.solution)+'</code></pre><p>'+esc(t.explanation)+'</p>';
+    html+='<button class="btn secondary" id="edu-hint" '+(r.hint>=5?'disabled':'')+'>'+(r.hint===4?'Revelar solução (registra ajuda)':'Pedir dica '+(r.hint+1))+'</button><p id="edu-hint-msg" aria-live="polite"></p></div>';
+    if(t.kind==='cpp')html+='<div class="card edu-panel" id="edu-lab"></div>';
+    html+='<div class="card edu-panel"><h2>Casos de teste</h2><p>Compare resultados esperados e observados. '+(t.kind==='cpp'?'No Visual Studio, compile o código registrado e execute uma vez por caso. Digite a entrada quando houver; copie a saída real.':t.kind==='ue'?'Execute cada cenário na Unreal e registre o resultado real. Não use previsão como evidência.':'Registre o resultado da sua simulação ou verificação real.')+'</p>';
+    t.cases.forEach(function(test,i){html+='<div class="edu-test"><h3>Caso '+(i+1)+'</h3><p><b>Entrada / situação:</b></p><pre>'+esc(test.input||'(sem entrada)')+'</pre><p><b>Esperado:</b></p><pre>'+esc(test.expected)+'</pre><label for="edu-obs-'+i+'">Resultado observado por você</label><textarea id="edu-obs-'+i+'" maxlength="20000" rows="3" '+(!r.attempts?'disabled':'')+'>'+esc(r.observed[i]||'')+'</textarea></div>';});
+    html+='<label class="edu-check"><input type="checkbox" id="edu-external" '+(r.externalHelp?'checked disabled':'')+'> Usei ajuda externa (IA, outra pessoa ou solução pronta) neste desafio. O registro é permanente para não confundir ajuda com autonomia.</label>';
+    html+='<label class="edu-check"><input type="checkbox" id="edu-confirm" '+(r.confirmed?'checked ':'')+(!r.attempts?'disabled':'')+'> '+(t.kind==='cpp'?'Compilei e executei o código registrado, conferi todos os resultados e os requisitos do enunciado.':t.kind==='ue'?'Executei o projeto na Unreal, conferi os casos reais e os requisitos.':'Conferi todos os passos, resultados e requisitos, sem inventar evidência.')+'</label><button class="btn" id="edu-verify">Registrar prática autodeclarada</button><p id="edu-result" aria-live="polite">'+esc(EDU02.status(r))+'</p><p class="muted">'+(t.kind==='ue'?'Este registro é autodeclarado: não compila Unreal nem avalia automaticamente o resultado observado.':'Este registro manual compara apenas a saída informada. A execução real, quando disponível, aparece no painel de laboratório separado; não certifica autoria.')+' A autonomia é autodeclarada e considera dicas e ajuda externa registrada.</p></div>';
+    if(r.attempts)html+='<details class="card"><summary class="sum">Última tentativa registrada (não é avaliação automática)</summary><pre>'+esc(r.snapshot)+'</pre></details>';
+    html+='<div class="btnrow"><button class="btn secondary" data-go="licao/'+lessonId+'">Voltar à aula</button><button class="btn secondary" data-go="competencias">Mapa de competências</button></div>';
+    c.innerHTML=html;bindGo(c);if(!keepScroll)window.scrollTo(0,0);
+    var draft=$('edu-draft'), msg=$('edu-msg');
+    if(t.kind==='cpp') EDU03.task($('edu-lab'),state.edu03,t,r,save);
+    draft.addEventListener('input',function(){r.draft=draft.value;save();if($('edu-lab'))$('edu-lab').querySelector('[data-lab-summary]').textContent=EDU03.summary(state.edu03,t.id,r);$('edu-save').textContent='Rascunho atualizado. Registre nova tentativa antes de testar uma versão alterada.';});
+    $('edu-submit').addEventListener('click',function(){r.draft=draft.value;if(!EDU02.submit(r,t)){msg.textContent='Escreva uma tentativa primeiro.';return;}save();renderEduTask(id,true);$('edu-msg').textContent='Tentativa registrada. Agora teste ou peça uma dica.';$('edu-submit').focus();});
+    $('edu-copy').addEventListener('click',async function(){try{await navigator.clipboard.writeText(draft.value);msg.textContent='Rascunho copiado.';}catch(_){draft.focus();draft.select();msg.textContent='Texto selecionado. Use Copiar no menu do dispositivo.';}});
+    $('edu-hint').addEventListener('click',function(){if(!EDU02.hint(r)){$('edu-hint-msg').textContent='Registre sua tentativa atual primeiro.';return;}save();renderEduTask(id,true);$('edu-hint-msg').textContent='Ajuda registrada.';if(!$('edu-hint').disabled)$('edu-hint').focus();else{$('edu-hint-msg').tabIndex=-1;$('edu-hint-msg').focus();}});
+    t.cases.forEach(function(_,i){$('edu-obs-'+i).addEventListener('input',function(){r.observed[i]=this.value;r.evidence=null;r.confirmed=false;$('edu-confirm').checked=false;$('edu-result').textContent=EDU02.status(r);save();});});
+    $('edu-external').addEventListener('change',function(){if(this.checked){r.externalHelp=true;r.evidence=null;this.disabled=true;save();$('edu-result').textContent=EDU02.status(r);}});
+    $('edu-confirm').addEventListener('change',function(){r.confirmed=this.checked;if(!r.confirmed)r.evidence=null;$('edu-result').textContent=EDU02.status(r);save();});
+    $('edu-verify').addEventListener('click',function(){if(!EDU02.verify(r,t)){$('edu-result').textContent=r.attempts&&r.observed.every(v=>v.trim())&&!EDU02.outputsMatch(r,t)?'Uma ou mais saídas registradas diferem das esperadas. Revise, corrija e teste de novo.':'Registre o rascunho atual, preencha cada resultado observado e confirme a conferência.';return;}save();$('edu-result').textContent=EDU02.status(r)+(t.kind==='ue'?' — registro manual salvo, não verificado pela plataforma Unreal.':' — registro salvo, não verificado por compilador.');});
+  }
   // ---------- Início ----------
   function init() {
     renderSidebar();
-    var ham = $("hamburger"), scrim = $("scrim");
-    ham.addEventListener("click", function () {
-      var open = $("sidebar").classList.toggle("open");
-      scrim.classList.toggle("hidden", !open);
-      ham.setAttribute("aria-expanded", String(open));
-    });
-    scrim.addEventListener("click", closeMenu);
+    var ham=$("hamburger"),scrim=$("scrim"),sb=$("sidebar");
+    ham.addEventListener("click",function(){var open=sb.classList.toggle("open");scrim.classList.toggle("hidden",!open);syncMenu();if(open)$("menu-close").focus();});
+    scrim.addEventListener("click",function(){closeMenu(true);});
+    $("a11y-shortcut").addEventListener("click",function(){go("acessibilidade");});
+    $("skip-content").addEventListener("click",function(e){e.preventDefault();$("content").focus();});
+    document.addEventListener("keydown",function(e){if(!sb.classList.contains("open"))return;if(e.key==="Escape"){e.preventDefault();closeMenu(true);}else if(e.key==="Tab"){var items=Array.from(sb.querySelectorAll('button:not(:disabled),input:not(:disabled),a[href]')).filter(el=>el.getClientRects().length);if(!items.length)return;var first=items[0],last=items[items.length-1];if(e.shiftKey&&document.activeElement===first){e.preventDefault();last.focus();}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus();}}});
+    window.addEventListener("resize",syncMenu);syncMenu();
+    if(typeof ResizeObserver!=="undefined")new ResizeObserver(function(){document.documentElement.style.setProperty('--header-height',document.querySelector('.topbar').offsetHeight+'px');}).observe(document.querySelector('.topbar'));
+    // Make horizontally scrollable code reachable by keyboard, including later-rendered exercises.
+    function enhance(){ $("content").querySelectorAll('pre:not([aria-hidden]):not([tabindex])').forEach(function(el){el.tabIndex=0;el.setAttribute('role','region');el.setAttribute('aria-label','Bloco de código ou saída');}); }
+    new MutationObserver(enhance).observe($("content"),{childList:true,subtree:true});
     window.addEventListener("hashchange", route);
-    route();
-    if ("serviceWorker" in navigator) {
-      window.addEventListener("load", function () {
-        navigator.serviceWorker.register("service-worker.js").catch(function () {});
-      });
+    route(false);
+    if ("serviceWorker" in navigator && location.origin !== "http://127.0.0.1:8765" && (location.protocol === "https:" || location.protocol === "http:")) {
+      var register = function () { navigator.serviceWorker.register("service-worker.js").catch(function (e) { console.warn("PWA: cache offline não instalado", e); }); };
+      if (document.readyState === "complete") register();
+      else window.addEventListener("load", register, {once:true});
     }
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
