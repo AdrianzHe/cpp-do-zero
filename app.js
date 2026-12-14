@@ -236,7 +236,10 @@
     if (parts[0] === "competencias") return renderEduCompetencies();
     if (parts[0] === "pratica2") return renderEduTask(parts[1]);
     if (parts[0] === "mapa") return renderMapa();
-    if (parts[0] === "licao") return renderLesson(parts[1]);
+    if (parts[0] === "licao") {
+      if (PASSO.has(parts[1]) && parts[2] !== "texto") return PASSO.render($("content"), parts[1], go, nextLessonId(parts[1]));
+      return renderLesson(parts[1]);
+    }
     if (parts[0] === "semana") return renderWeek(parseInt(parts[1], 10));
     if (parts[0] === "revisao") return renderRevisao();
     if (parts[0] === "flash") return renderFlashcards();

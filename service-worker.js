@@ -1,7 +1,7 @@
 /* CPP-EDU-01: cache exclusivo deste escopo; atualização atômica do conjunto de arquivos. */
 const PREFIX = 'cpp-do-zero:' + self.registration.scope + ':';
-const CACHE = PREFIX + 'edu09-final-v1';
-const FILES = ['./', './index.html', './styles.css', './app.js', './data.js', './practice.js', './pensar.js', './edu02-data.js', './edu02.js', './edu03-traces.js', './edu03.js', './edu07-mechanics.js', './edu07-projects.js', './edu07.js', './edu08.js', './manifest.json', './icon.svg', './icon-192.png', './icon-512.png'];
+const CACHE = PREFIX + 'edu10-passo-v1';
+const FILES = ['./', './index.html', './styles.css', './app.js', './passo.js', './data.js', './practice.js', './pensar.js', './edu02-data.js', './edu02.js', './edu03-traces.js', './edu03.js', './edu07-mechanics.js', './edu07-projects.js', './edu07.js', './edu08.js', './manifest.json', './icon.svg', './icon-192.png', './icon-512.png'];
 self.addEventListener('install', event => {
   event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(FILES.map(f => new Request(new URL(f, self.registration.scope), {cache: 'reload'})))).then(() => self.skipWaiting()));
 });
